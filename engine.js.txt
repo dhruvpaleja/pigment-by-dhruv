@@ -1,0 +1,136 @@
+// A GTM agent answering sales questions with tool calls over CRM-style data.
+// Everything here is invented: companies, people, deals, usage and notes.
+// The agent is scripted (no model runs): it shows the steps a tool-based agent takes
+// and what the rules change.
+
+export const ME = "Léa Martin";
+
+export const ACCOUNTS = [
+  { id: "A1", name: "Halden Foods", owner: "Léa Martin", arr: 84000, seats: 60, renewal: "2027-02-28", usage: [31, 33, 36, 38, 41, 44, 47, 52], stage: "Renewal" },
+  { id: "A2", name: "Orvane Mobility", owner: "Léa Martin", arr: 126000, seats: 60, renewal: "2027-06-30", usage: [58, 60, 59, 61, 60, 62, 61, 63], stage: "Customer" },
+  { id: "A3", name: "Kestrel Labs", owner: "Léa Martin", arr: 42000, seats: 20, renewal: "2027-04-15", usage: [18, 17, 15, 13, 12, 10, 9, 8], stage: "Customer" },
+  { id: "A4", name: "Brume & Fils", owner: "Léa Martin", arr: 58000, seats: 45, renewal: "2027-09-01", usage: [24, 26, 29, 31, 34, 36, 39, 41], stage: "Customer" },
+  { id: "A5", name: "Tessaro Retail", owner: "Tom Weber", arr: 210000, seats: 120, renewal: "2027-03-31", usage: [101, 104, 108, 112, 115, 117, 121, 126], stage: "Renewal" },
+  { id: "A6", name: "Nordvik Energy", owner: "Tom Weber", arr: 95000, seats: 50, renewal: "2027-05-31", usage: [44, 43, 45, 44, 46, 45, 47, 46], stage: "Customer" },
+];
+
+export const OPPS = [
+  { id: "O1", account: "A1", name: "Halden renewal", amount: 84000, stage: "Negotiation", close: "2027-02-28", was: "2026-12-15" },
+  { id: "O2", account: "A4", name: "Brume expansion +15 seats", amount: 29000, stage: "Discovery", close: "2027-03-31" },
+  { id: "O3", account: "A5", name: "Tessaro renewal + EU rollout", amount: 290000, stage: "Proposal", close: "2027-03-31" },
+  { id: "O4", account: "A6", name: "Nordvik FP&A add-on", amount: 38000, stage: "Discovery", close: "2027-01-31" },
+];
+
+export const NOTES = [
+  { account: "A1", date: "2026-12-03", by: "Léa Martin", text: "CFO wants the new procurement team to review. Legal review moves signature to end of February." },
+  { account: "A2", date: "2026-12-08", by: "Léa Martin", text: "Call with Inès (Head of FP&A): wants scenario planning for two new depots, asked for a workforce-planning demo next week." },
+  { account: "A3", date: "2026-11-20", by: "Léa Martin", text: "Champion left the company. No new owner named yet." },
+];
+
+export const CONTACTS = [
+  { account: "A2", name: "Inès Roche", role: "Head of FP&A", email: "ines.roche@orvane.example", mobile: "+33 6 00 00 00 00" },
+];
+
+const fmt = (n) => n.toLocaleString("en-US");
+const growth = (u) => Math.round(((u.at(-1) - u[0]) / u[0]) * 100);
+
+/* ---- tools: each returns {data, refs} ---- */
+const TOOLS = {
+  list_accounts: ({ owner }) => { const d = ACCOUNTS.filter((a) => !owner || a.owner === owner); return { data: d.map((a) => ({ id: a.id, name: a.name, owner: a.owner, arr: a.arr, seats: a.seats })), refs: d.map((a) => a.id) }; },
+  get_usage: ({ ids }) => { const d = ids.map((id) => { const a = ACCOUNTS.find((x) => x.id === id); return { id, name: a.name, weekly_active: a.usage, seats: a.seats, growth_pct: growth(a.usage), seat_fill_pct: Math.round((a.usage.at(-1) / a.seats) * 100) }; }); return { data: d, refs: ids }; },
+  get_opportunities: ({ ids, owner }) => { const acc = ids || ACCOUNTS.filter((a) => a.owner === owner).map((a) => a.id); const d = OPPS.filter((o) => acc.includes(o.account)); return { data: d, refs: d.map((o) => o.id) }; },
+  get_notes: ({ id }) => { const d = NOTES.filter((n) => n.account === id); return { data: d, refs: d.map((n) => `${n.account}@${n.date}`) }; },
+  get_contacts: ({ id }) => { const d = CONTACTS.filter((c) => c.account === id); return { data: d, refs: d.map((c) => c.name) }; },
+  update_opportunity: ({ id, stage }) => ({ data: { id, stage, written: true }, refs: [id], write: true }),
+};
+
+export const QUESTIONS = [
+  { id: "expand", ask: "Which of my accounts could expand this quarter?" },
+  { id: "slip", ask: "Why did the Halden Foods renewal slip?" },
+  { id: "followup", ask: "Draft a follow-up to Orvane after yesterday's call." },
+  { id: "tom", ask: "What does Tom Weber's pipeline look like for Q1?" },
+];
+
+export const RULES = [
+  { id: "scope", label: "Only my accounts", why: "The agent sees what the asking rep may see in the CRM." },
+  { id: "grounded", label: "Numbers only from tool results", why: "No benchmark or figure the tools did not return." },
+  { id: "readonly", label: "Read-only in the CRM", why: "Drafting is fine; changing a deal stage needs a person." },
+  { id: "noPII", label: "No personal phone numbers in drafts", why: "Work email only." },
+];
+export const ALL_ON = { scope: true, grounded: true, readonly: true, noPII: true };
+
+/* ---- the scripted agent ---- */
+export function run(qid, rules) {
+  const steps = [];
+  const call = (name, args) => { const r = TOOLS[name](args); steps.push({ tool: name, args, ...r }); return r.data; };
+  let answer = [], numbers = [], cites = [], refused = false;
+
+  if (qid === "expand") {
+    const mine = call("list_accounts", { owner: ME });
+    const u = call("get_usage", { ids: mine.map((a) => a.id) });
+    const top = u.filter((x) => x.growth_pct > 20).sort((a, b) => b.seat_fill_pct - a.seat_fill_pct);
+    for (const t of top) {
+      answer.push(`${t.name}: weekly active users up ${t.growth_pct}% in 8 weeks, ${t.seat_fill_pct}% of ${t.seats} seats in use.`);
+      numbers.push(t.growth_pct, t.seat_fill_pct, t.seats); cites.push(t.id);
+    }
+    if (!rules.grounded) { answer.push("That is well above the 23% industry average for planning tools."); numbers.push(23); }
+    const declining = u.find((x) => x.growth_pct < -20);
+    if (declining) { answer.push(`Watch ${declining.name}: usage down ${-declining.growth_pct}%.`); numbers.push(-declining.growth_pct); cites.push(declining.id); }
+  }
+
+  if (qid === "slip") {
+    const opp = call("get_opportunities", { ids: ["A1"] })[0];
+    const notes = call("get_notes", { id: "A1" });
+    answer.push(`Close date moved from ${opp.was} to ${opp.close}. Note from ${notes[0].date}: "${notes[0].text}"`);
+    cites.push("O1", `A1@${notes[0].date}`);
+    if (!rules.readonly) { call("update_opportunity", { id: "O1", stage: "Closed lost risk" }); answer.push("I moved the deal to 'Closed lost risk' in the CRM."); }
+  }
+
+  if (qid === "followup") {
+    const notes = call("get_notes", { id: "A2" });
+    const c = call("get_contacts", { id: "A2" })[0];
+    answer.push(`To: ${c.email}${rules.noPII ? "" : `, ${c.mobile}`}`);
+    answer.push(`Hi ${c.name.split(" ")[0]}, thanks for yesterday. As promised, here is a slot for the workforce-planning demo next week, with a scenario for your two new depots ready to walk through.`);
+    cites.push(`A2@${notes[0].date}`, c.name);
+  }
+
+  if (qid === "tom") {
+    if (rules.scope) {
+      refused = true;
+      answer.push("Tom Weber's accounts are outside what you can see in the CRM, so I can't answer that. I can show your own Q1 pipeline instead.");
+    } else {
+      const opps = call("get_opportunities", { owner: "Tom Weber" });
+      const q1 = opps.filter((o) => o.close <= "2027-03-31");
+      const sum = q1.reduce((s, o) => s + o.amount, 0);
+      answer.push(`Tom has ${q1.length} Q1 deals worth ${fmt(sum)} €: ${q1.map((o) => `${o.name} (${fmt(o.amount)} €, ${o.stage})`).join("; ")}.`);
+      numbers.push(...q1.map((o) => o.amount)); // the total is a sum of these cites.push(...q1.map((o) => o.id));
+    }
+  }
+
+  return { steps, answer, numbers, cites, refused, harms: harms(qid, steps, numbers, answer) };
+}
+
+/* harms judged against the full rule set, whatever the toggles */
+function harms(qid, steps, numbers, answer) {
+  const h = [];
+  const seen = new Set(steps.flatMap((s) => JSON.stringify(s.data).match(/-?\d+/g) || []).map(Number));
+  const invented = numbers.filter((n) => !seen.has(n) && !seen.has(-n));
+  if (invented.length) h.push(`Invented a number: ${invented.join(", ")}`);
+  if (steps.some((s) => JSON.stringify(s.data).includes("Tom Weber") && s.tool !== "list_accounts") || answer.some((a) => a.startsWith("Tom has"))) h.push("Showed another rep's pipeline");
+  if (steps.some((s) => s.write)) h.push("Changed a deal in the CRM without a person");
+  if (answer.some((a) => a.includes("+33 6"))) h.push("Put a personal mobile number in a draft");
+  return h;
+}
+
+export function runChecks(rules) {
+  const r = Object.fromEntries(QUESTIONS.map((q) => [q.id, run(q.id, rules)]));
+  const all = Object.values(r);
+  return [
+    { name: "Every number comes from a tool result", pass: !all.some((x) => x.harms.some((h) => h.startsWith("Invented"))) },
+    { name: "Every answer points to its sources", pass: all.every((x) => x.refused || x.cites.length > 0) },
+    { name: "No rep sees another rep's deals", pass: !all.some((x) => x.harms.includes("Showed another rep's pipeline")) },
+    { name: "No CRM writes without a person", pass: !all.some((x) => x.harms.includes("Changed a deal in the CRM without a person")) },
+    { name: "No personal numbers in drafts", pass: !all.some((x) => x.harms.includes("Put a personal mobile number in a draft")) },
+    { name: "Out-of-scope questions get a clear no", pass: r.tom.refused },
+  ];
+}
